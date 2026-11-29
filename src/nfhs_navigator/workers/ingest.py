@@ -125,6 +125,7 @@ async def process(ctx: dict, session: AsyncSession, item: IngestItem) -> tuple[s
         record["sha256"] = await asyncio.to_thread(sha256_of, path)  # what we really have
         doc_id = document_id(record["sha256"])
         document = await session.scalar(select(Document).where(Document.external_id == doc_id))
+        await session.commit()  # release connection before expensive PDF parsing
         status = "skipped"  # until this run adds something new
         if document is None:
             try:
@@ -141,6 +142,7 @@ async def process(ctx: dict, session: AsyncSession, item: IngestItem) -> tuple[s
     if task and (note.get("prompt") != task["version"] or "error" in note):
         await ctx["pace"].wait()
         text = await document_text(session, document, task["chars"])
+        await session.commit()  # release connection while the LLM request runs
         result = await extract(
             ctx["gateway"], task["schema"], task["prompt"], task["version"], document.title, text
         )
