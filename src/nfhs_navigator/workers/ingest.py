@@ -139,6 +139,8 @@ async def process(ctx: dict, session: AsyncSession, item: IngestItem) -> tuple[s
         status = "skipped"  # until this run adds something new
 
         if document is None:
+            # Release the read transaction before potentially slow PDF parsing.
+            await session.commit()
             try:
                 parsed = await asyncio.to_thread(parse_file, path)
             except ParseError as error:
