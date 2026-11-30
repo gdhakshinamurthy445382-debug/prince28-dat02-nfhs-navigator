@@ -395,3 +395,69 @@ The largest application-specific Docker layer is 96.3 MB, created by COPY --chow
 - Cost at list price: Rs 0.2454 in total, Rs 0.02454 per document (approximately Rs 0.0245).
 ### One thing that went wrong today, and how I fixed it
 - Router v1 missed 8 questions; adding clearer prompt definitions/examples in v2/v3 brought the test score to 20/20, and tightening the personal definition in v4 kept it at 20/20.
+
+
+
+### D10 · Queue and worker
+
+- First run: 1 document queued, finished in not recorded s. Done 1, skipped 0, failed 0 (initial single-item queue check; full timing not captured).
+- Pace: INGEST_RPM = 12, INGEST_CONCURRENCY = 2 (2 workers processing concurrently, rate limit 12 RPM).
+
+### Kill test
+
+- Queued: 20. At the kill: queued 11, running 2, done 7, failed 0.
+- After the new worker: done 20 + skipped 0 + failed 0 = 20.
+- Documents in the database: 20, different ids: 20 (must be equal).
+- The interrupted items came back after approximately 71 seconds. Why that long: the retry defer/backoff and PDF parsing/worker processing delayed completion; the unfinished items were recovered on worker startup.
+- Why nothing was doubled (one sentence, in my own words): Postgres tracks each ingestion item and the document hash, so retries check whether the document already exists before inserting it again.
+
+### Dead-letter list
+
+| Stage (parse / extract / download / gave up) | Items | What I did |
+|---|---|---|
+| Worker interrupted / retry | Items 8 and 9 | Restarted worker; both recovered and completed on attempt 2 without duplicates. |
+| Gave up after max retries (local test) | 0 final dead letters | All 20 eventually completed. |
+| Database connection failure (Render) | Items 13 and 14 | Hit PostgreSQL connection-closed errors, retried 3 times, then dead-lettered. Added connection-release fix, merged PR #14, and deployed it. Pending retry verification. |
+
+### Live ingestion
+
+- NFHS Navigator on Render: 3 of 5 documents done, 2 failed. The reasons: PostgreSQL asyncpg connection closed during document inserts after long processing; both items reached 3 attempts.
+- A request without the token gets status 401 (Missing or wrong X-Admin-Token).
+
+### Week 2 against Monday's estimate
+
+- docs/CAPACITY.md said: 204 pages, tokens not recorded. docs/INGEST_REPORT.md says: 4,519 pages, 2,686,524 estimated tokens.
+- The difference, and why: The ingested collection is about 22.2 times the 204-page baseline. The collection scope is larger than Monday's baseline, so it is not an apples-to-apples capacity forecast. Token count is a rough character-based estimate (text characters divided by 4), not a tokenizer measurement.
+
+### One thing that went wrong today, and how I fixed it
+
+The Render ingestion worker lost its PostgreSQL connection during slow PDF parsing/LLM processing. I added commits to release the database connection before expensive work and wrote a regression test that verifies zero checked-out connections during parsing and extraction. All 159 tests passed with 86% coverage. I merged PR #14 and deployed commit 85be0fd. Retrying the two failed documents is still pending.
+
+
+### D11 · My decision
+
+Spot checks (5 per strategy, seed 11). For each: could it answer a question on its own?
+
+| # | Strategy | Document, page | Tokens | Makes sense alone? | Problem (cut table, mid-sentence, no section…) |
+|---|---|---|---:|---|---|
+| 1 | structure | Meghalaya, p. 47 | 335 | Partly | Starts with drinking-water figures, then joins Table 4 household characteristics and water treatment data; ends with a cut-off word. |
+| 2 | structure | Meghalaya, p. 53 | 400 | Yes, mostly | Household goods, transport and agricultural land indicators are grouped coherently, but the chunk ends at a table boundary/cut-off value. |
+| 3 | structure | Meghalaya, p. 202 | 93 | Yes | Sampling-error variables with a clear table heading and variable/estimate/base-population context; ends as the women section begins. |
+| 4 | structure | Nagaland, p. 160 | 81 | Partly | Public health sector categories are grouped together, but the table heading/column context is incomplete. |
+| 5 | structure | Telangana, p. 12 | 53 | Yes | A complete paragraph about publishing wealth-quintile indicators; short but self-contained. |
+| 6 | fixed | Maharashtra, p. 29 | 398 | No | Starts mid-sentence and cuts off mid-sentence in the ICDS/anganwadi section. |
+| 7 | fixed | NFHS-5 National report, p. 173 | No | 399 | Mixes smoking-related data, caste/tribe data and Table 98 participation in decision-making; context is lost. |
+| 8 | fixed | Nagaland, p. 126 | 391 | No | Initial-breastfeeding table starts, but rows are cut off before the table is complete. |
+| 9 | fixed | Nagaland, p. 176 | No | 384 | Contains preceding table data, then Table 100 on women's access to money, and cuts off table content. |
+| 10 | fixed | Sikkim, p. 79 | 387 | No | Private health sector data runs into another contraceptive-source table; multiple contexts are mixed. |
+
+- The chunk that holds the answer to my question 1 ("What percentage of children under 5 are stunted in Tamil Nadu according to NFHS-5?"): structure chunk ___ (page ___), fixed chunk ___ . Which one would I rather show the model?
+  - I still need to locate the Tamil Nadu stunting answer in both strategies. The current five spot checks do not contain that answer. I would rather show the model a structure-aware chunk if it preserves the indicator, population, state and NFHS context together.
+
+- I chose the **structure** strategy because the median chunk is 299 tokens (compared with 398 for fixed), and my spot checks showed that structure-aware chunks generally preserve more meaningful context, while fixed chunks frequently cut sentences and tables or mix unrelated information.
+
+- Chunk size: **400 tokens maximum target**, because it keeps chunks manageable for retrieval while allowing structure-aware chunking to preserve meaningful paragraphs, headings and tables. I would rather have a meaningful chunk of variable size than force every chunk to exactly 400 tokens.
+
+### One thing that went wrong today, and how I fixed it
+
+Some structure-aware chunks still combined adjacent tables or ended with incomplete content, such as chunk 9294. Fixed-size chunks also frequently cut sentences and tables. I inspected actual chunks using the spot-check command and compared the two strategies instead of trusting the statistics alone. I concluded that structure-aware chunking is the better default, but large tables and section boundaries still need improvement.
